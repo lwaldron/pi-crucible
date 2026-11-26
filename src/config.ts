@@ -15,6 +15,25 @@ const Text = (description: string, maxLength = 4000) => Type.String({ minLength:
 const Name = Type.String({ pattern: "^[a-z][a-z0-9-]{0,31}$" });
 const Repo = Type.String({ pattern: "^[\\w.-]+/[\\w.-]+$", description: '"owner/name" on GitHub' });
 
+// A base branch name goes into host commands, prompts and `gh pr create`, so it is held to a strict
+// subset of git's ref rules: slash-separated components of [A-Za-z0-9._-], none starting with "."
+// or "-", none ending in "." or ".lock", no "..". That leaves no shell metacharacter to quote.
+const BRANCH_COMPONENT = "[A-Za-z0-9_][A-Za-z0-9._-]*";
+export const BRANCH_PATTERN = `^${BRANCH_COMPONENT}(/${BRANCH_COMPONENT})*$`;
+
+/** Why `name` is not a usable base branch, or null when it is. */
+export function branchNameProblem(name: unknown): string | null {
+  if (typeof name !== "string" || name.length > 100 || !new RegExp(BRANCH_PATTERN).test(name)) {
+    return "must be a branch name of letters, digits, '.', '_', '-' and '/' (at most 100 characters)";
+  }
+  if (name.includes("..") || name.split("/").some((c) => c.endsWith(".") || c.endsWith(".lock"))) {
+    return 'may not contain ".." or a component ending in "." or ".lock"';
+  }
+  // HEAD is a symref, and an issue branch is what a run writes: neither can be what a run is based on.
+  if (name === "HEAD" || /^issue-\d+-/.test(name)) return 'may not be HEAD or an issue branch (issue-<n>-...)';
+  return null;
+}
+
 export const EngineConfig = Type.Object(
   {
     design: Text(
@@ -44,12 +63,12 @@ export const EngineConfig = Type.Object(
             minLength: 1,
             maxLength: 500,
             pattern: "^[^\\x00]*\\S[^\\x00]*$",
-            description: "Shell command, run with sh from the worktree root. Integration runs it on the host exactly as written, granted only when /crucible read the config from origin/main.",
+            description: "Shell command, run with sh from the worktree root. Integration runs it on the host exactly as written, granted only when /crucible read the config from origin/<base>.",
           }),
         },
         { additionalProperties: false },
       ),
-      { maxItems: 8, description: "Commands every writing stage runs and reports, by name; after merging main, integration runs all of them as host commands. Empty: the run reports \"no checks configured\"." },
+      { maxItems: 8, description: "Commands every writing stage runs and reports, by name; after merging the base branch, integration runs all of them as host commands. Empty: the run reports \"no checks configured\"." },
     ),
     lenses: Type.Record(Name, Text("What this reviewer checks.", 3000), {
       additionalProperties: false,
@@ -100,6 +119,14 @@ const LAUNCHER_FIELDS = {
     }),
   ),
   parent: Type.Optional(Type.Integer({ minimum: 1, description: "Tracking issue; follow-up issues become its sub-issues." })),
+  base: Type.Optional(
+    Type.String({
+      maxLength: 100,
+      pattern: BRANCH_PATTERN,
+      description:
+        "Branch that runs start from, merge and open PRs against (default: the repository's default branch, e.g. devel for Bioconductor packages). The config is read from origin/<base>.",
+    }),
+  ),
   defaultLenses: Type.Optional(
     Type.Array(Name, { minItems: 1, description: 'Lenses every run gets; must include "code" (default ["code"]).' }),
   ),
@@ -147,6 +174,10 @@ export function crucibleFileErrors(value: unknown): string[] {
   if (!Value.Check(CrucibleFile, value)) return errors(CrucibleFile, value, []);
   const out = engineRules(value);
   if (value.defaultLenses && !value.defaultLenses.includes("code")) out.push('/defaultLenses: must include "code"');
+  if (value.base !== undefined) {
+    const problem = branchNameProblem(value.base);
+    if (problem) out.push(`/base: ${problem}`);
+  }
   for (const lens of value.defaultLenses ?? []) {
     if (!value.lenses[lens]) out.push(`/defaultLenses: no lens named "${lens}"`);
   }

@@ -9,7 +9,7 @@
 // Registration is per session (pi-subagents' rule): register on session_start, dispose on
 // session_shutdown. The script is re-read on each session_start, so a local checkout picks up
 // edits after /reload. So are the check grants (src/resource.ts CheckGrants): each launch from an
-// origin/main config appends one as a session entry, and session_start rebuilds them from the
+// origin/<base> config appends one as a session entry, and session_start rebuilds them from the
 // entries, so a run that auto-resumes after /reload resolves to the script it started with.
 
 import { randomUUID } from "node:crypto";
@@ -131,7 +131,8 @@ export default function (pi: ExtensionAPI) {
       for (const w of plan.warnings) ctx.ui.notify(w, "warning");
       if (options.dryRun) {
         ctx.ui.notify(
-          `Dry run: would prepare ${plan.worktree} on ${plan.branch} and launch "${RESOURCE_NAME}"\n` +
+          `Dry run: would prepare ${plan.worktree} on ${plan.branch} from origin/${plan.base} and launch "${RESOURCE_NAME}"\n` +
+            `Base: ${plan.base} (the PR targets it)\n` +
             `Config: ${plan.configSource}\n` +
             `Args:\n` +
             JSON.stringify(plan.args, null, 2),
@@ -171,9 +172,10 @@ export default function (pi: ExtensionAPI) {
   async function launch(plan: Plan): Promise<{ note: string; id?: string }> {
     const note = await ensureWorktree(exec, plan, exists);
     await resolveWorktree(exec, plan);
-    // Only a config read from origin/main may grant its checks; the run's resolve compares with this.
+    // Only a config read from origin/<base> may grant its checks, and only to a run against that
+    // base; the run's resolve compares with this.
     if (plan.configOnMain) {
-      const grant: CheckGrant = { worktree: plan.args.worktree as string, checks: (plan.args.config as EngineConfig).checks };
+      const grant: CheckGrant = { worktree: plan.args.worktree as string, checks: (plan.args.config as EngineConfig).checks, base: plan.base };
       pi.appendEntry(CHECK_GRANT_ENTRY, grant);
       checkGrants.record(grant);
     }
@@ -188,6 +190,7 @@ export default function (pi: ExtensionAPI) {
     issue: plan.args.issue as number,
     worktree: plan.worktree,
     branch: plan.branch,
+    base: plan.base,
     startAt: plan.startAt,
     lenses: plan.args.lenses as string[],
     seam: Boolean(plan.args.seam),
@@ -217,7 +220,7 @@ export default function (pi: ExtensionAPI) {
     label: "Crucible launch",
     description:
       "Start a pi-crucible run (spec → implement → review → revise → integrate → PR) for an issue in the current " +
-      "repository, through the same code as `/crucible <issue>`: reads .pi/crucible.json from origin/main, prepares the " +
+      "repository, through the same code as `/crucible <issue>`: reads .pi/crucible.json from origin/<base> (the default branch unless the config sets \"base\"), prepares the " +
       "issue's worktree and launches the workflow in the background. Returns the run id. Do not build workflow args by " +
       "hand or launch pi-crucible through subagent directly; use this. Launch only issues the user asked you to run. " +
       "The run opens a PR that a person merges: never merge, approve or close it yourself.",

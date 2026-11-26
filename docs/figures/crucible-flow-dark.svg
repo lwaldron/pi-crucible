@@ -35,7 +35,7 @@
 <text x="1298" y="142" font-family="Inter, 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="21" fill="#e6edf3" font-weight="650" text-anchor="start" xml:space="preserve">Integrate · Haiku</text>
 <text x="1298" y="177" font-family="'JetBrains Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="15" fill="#9198a1" font-weight="400" text-anchor="start" xml:space="preserve">host: fetch</text>
 <text x="1298" y="200" font-family="'JetBrains Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="15" fill="#9198a1" font-weight="400" text-anchor="start" xml:space="preserve">Haiku: merge</text>
-<text x="1298" y="223" font-family="'JetBrains Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="15" fill="#9198a1" font-weight="400" text-anchor="start" xml:space="preserve">  origin/main</text>
+<text x="1298" y="223" font-family="'JetBrains Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="15" fill="#9198a1" font-weight="400" text-anchor="start" xml:space="preserve">  origin/&lt;base&gt;</text>
 <text x="1298" y="246" font-family="'JetBrains Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="15" fill="#9198a1" font-weight="400" text-anchor="start" xml:space="preserve">host: every check</text>
 <rect x="1580" y="110" width="240" height="175" rx="12" fill="#4aa8e81f" stroke="#4aa8e8" stroke-width="2"/>
 <text x="1598" y="142" font-family="Inter, 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="21" fill="#e6edf3" font-weight="650" text-anchor="start" xml:space="preserve">PR · Sonnet</text>

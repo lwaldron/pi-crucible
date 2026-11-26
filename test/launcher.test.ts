@@ -6,6 +6,7 @@ import path from "node:path";
 import extension, { HOSTING } from "../extensions/crucible.ts";
 import { engineConfigErrors, crucibleFileErrors } from "../src/config.ts";
 import {
+  defaultBranch,
   ensureWorktree,
   findIssueBranch,
   labelProblems,
@@ -98,6 +99,8 @@ const repoRules = (state = "OPEN", extra: [RegExp, { stdout?: string; code?: num
   ...extra,
   [/^git rev-parse --path-format=absolute --git-common-dir$/, { stdout: "/src/pi-crucible/.git\n" }],
   [/^git remote get-url origin$/, { stdout: "git@github.com:seandavi/pi-crucible.git\n" }],
+  [/^gh repo view seandavi\/pi-crucible --json defaultBranchRef --jq \.defaultBranchRef\.name$/, { stdout: "main\n" }],
+  [/^git symbolic-ref --quiet refs\/remotes\/origin\/HEAD$/, { stdout: "refs/remotes/origin/main\n" }],
   [/^gh issue view 4 -R seandavi\/pi-crucible/, { stdout: JSON.stringify({ number: 4, title: issue.title, state, labels: [{ name: "seam" }] }) }],
   [/^gh label list -R seandavi\/pi-crucible/, { stdout: JSON.stringify(["needs:human", "seam", "review:ux"].map((name) => ({ name }))) }],
   [/^git fetch origin$/, {}],
@@ -187,9 +190,9 @@ test("the working tree is the fallback, with a warning, until origin/main has a 
   assert.ok(!s.lines().some((l) => l.startsWith("git cat-file blob")));
   assert.equal(plan.configOnMain, false, "its checks are not granted");
 
+  // With no origin/<base> at all there is nothing to branch from: that stops early (see the base tests).
   s = scripted(repoRules("OPEN", [[/^git rev-parse --verify --quiet refs\/remotes\/origin\/main$/, { code: 1 }]]));
-  plan = await prepare(s.exec, "/x", options, read);
-  assert.ok(plan.warnings.some((w) => w.startsWith("there is no origin/main; using")), plan.warnings.join());
+  await assert.rejects(prepare(s.exec, "/x", options, read), /there is no origin\/main\. Check that gh is logged in/);
   assert.ok(!s.lines().some((l) => l.startsWith("git cat-file")));
 
   await assert.rejects(
@@ -241,13 +244,17 @@ test("a failed fetch is a warning, not a stop", async () => {
   assert.match(plan.warnings[0], /could not fetch origin .*offline.*the config and the branch lookup used local refs/);
 });
 
-const plan = (startAt: Plan["startAt"] = "spec"): Plan => ({
-  repoRoot: "/src/r", worktree: "/src/r-worktrees/issue-4", branch: "issue-4-x", startAt, configSource: "test", configOnMain: true, args: {}, warnings: [],
+const plan = (startAt: Plan["startAt"] = "spec", base = "main"): Plan => ({
+  repoRoot: "/src/r", worktree: "/src/r-worktrees/issue-4", branch: "issue-4-x", startAt, configSource: "test", configOnMain: true, base, args: {}, warnings: [],
 });
 
 test("ensureWorktree creates a branch from origin/main, or reuses what exists", async () => {
   let s = scripted([[/^git fetch origin$/, {}], [/rev-parse --verify --quiet/, { code: 1 }], [/^git worktree add -b issue-4-x \/src\/r-worktrees\/issue-4 origin\/main$/, {}]]);
   assert.match(await ensureWorktree(s.exec, plan(), async () => false), /new branch issue-4-x from origin\/main/);
+
+  // A Bioconductor-style repository: the new branch starts from origin/devel.
+  s = scripted([[/^git fetch origin$/, {}], [/rev-parse --verify --quiet/, { code: 1 }], [/^git worktree add -b issue-4-x \/src\/r-worktrees\/issue-4 origin\/devel$/, {}]]);
+  assert.match(await ensureWorktree(s.exec, plan("spec", "devel"), async () => false), /new branch issue-4-x from origin\/devel/);
 
   s = scripted([[/^git fetch origin$/, {}], [/refs\/heads\/issue-4-x/, { code: 1 }], [/refs\/remotes\/origin\/issue-4-x/, {}], [/^git worktree add --track -b issue-4-x .* origin\/issue-4-x$/, {}]]);
   assert.match(await ensureWorktree(s.exec, plan("review"), async () => false), /tracking origin\/issue-4-x/);
@@ -325,12 +332,13 @@ test("/crucible prepares the worktree and launches the named resource over RPC",
   assert.match(sent[0].message.content, /branch issue-4-diff-for-reviewers/);
   assert.ok(sent[0].message.content.includes(HOSTING), "the agent is told a person merges (#35)");
   assert.match(sent[0].message.content, new RegExp(`Worktree: ${real} `));
-  // The grant resolve checks: origin/main's checks, for the real worktree.
-  assert.deepEqual(entries, [{ customType: CHECK_GRANT_ENTRY, data: { worktree: real, checks: crucibleFile.checks } }]);
+  // The grant resolve checks: origin/main's checks, for the real worktree and its base.
+  assert.deepEqual(entries, [{ customType: CHECK_GRANT_ENTRY, data: { worktree: real, checks: crucibleFile.checks, base: "main" } }]);
 
   notes.length = 0;
   await commands.crucible.handler("4 --dry-run", ctx);
-  assert.match(notes[0][1], /^Dry run: would prepare .*issue-4 on issue-4-diff-for-reviewers/);
+  assert.match(notes[0][1], /^Dry run: would prepare .*issue-4 on issue-4-diff-for-reviewers from origin\/main/);
+  assert.match(notes[0][1], /\nBase: main \(the PR targets it\)\n/);
   assert.match(notes[0][1], /\nConfig: origin\/main:\.pi\/crucible\.json \(0123456\)\n/);
   assert.equal(emitted.filter((e) => e.channel === "subagents:rpc:v1:request").length, 1, "dry run launches nothing");
   assert.equal(sent.length, 1, "dry run tells the agent nothing");
@@ -457,4 +465,96 @@ test("/factory still works, warning that it is now /crucible", async () => {
   await commands.factory.handler("", { cwd: "/x", ui: { notify: (m: string, l: string) => notes.push([l, m]) } });
   assert.deepEqual(notes[0], ["warning", "/factory is now /crucible (the project was renamed pi-crucible); /factory will go away."]);
   assert.match(notes[1][1], /^Usage: \/crucible <issue>/);
+});
+
+// ---- Base branch (seandavi/pi-crucible#63) ----------------------------------------------
+const DEVEL_SHA = "dddddddddddddddddddddddddddddddddddddddd";
+/** A repository whose default branch is devel (a Bioconductor package): no origin/main at all. */
+const develRules = (extra: [RegExp, { stdout?: string; code?: number }][] = [], file: object = crucibleFile) =>
+  repoRules("OPEN", [
+    ...extra,
+    [/^gh repo view /, { stdout: "devel\n" }],
+    [/^git rev-parse --verify --quiet refs\/remotes\/origin\/devel$/, { stdout: DEVEL_SHA + "\n" }],
+    [/^git rev-parse --verify --quiet refs\/remotes\/origin\/main$/, { code: 1 }],
+    [/^git cat-file -e dddddd.*:\.pi\/crucible\.json$/, {}],
+    [/^git cat-file blob dddddd.*:\.pi\/crucible\.json$/, { stdout: JSON.stringify(file) }],
+  ]);
+
+test("a repository whose default branch is devel reads its config from origin/devel and runs against devel", async () => {
+  const s = scripted(develRules());
+  const plan = await prepare(s.exec, "/x", options, async () => JSON.stringify(crucibleFile));
+  assert.equal(plan.base, "devel");
+  assert.equal(plan.args.base, "devel");
+  assert.equal(plan.configSource, "origin/devel:.pi/crucible.json (ddddddd)");
+  assert.equal(plan.configOnMain, true, "reviewed on its base, so its checks may be granted");
+  assert.deepEqual(argErrors(plan.args), []);
+  assert.ok(!s.lines().some((l) => l.includes("origin/main")), s.lines().join("\n"));
+
+  const w = scripted([[/^git fetch origin$/, {}], [/rev-parse --verify --quiet/, { code: 1 }], [/^git worktree add -b \S+ \S+ origin\/devel$/, {}]]);
+  assert.match(await ensureWorktree(w.exec, plan, async () => false), /from origin\/devel$/);
+});
+
+test("a repository on main gets base main", async () => {
+  const plan = await prepare(scripted(repoRules()).exec, "/x", options, async () => JSON.stringify(crucibleFile));
+  assert.equal(plan.args.base, "main");
+  assert.equal(plan.base, "main");
+});
+
+test("a base with no origin/<base> fails before anything is created, saying what to do", async () => {
+  const noMain: [RegExp, { code: number }] = [/^git rev-parse --verify --quiet refs\/remotes\/origin\/main$/, { code: 1 }];
+  await assert.rejects(
+    prepare(scripted(repoRules("OPEN", [noMain])).exec, "/x", options, async () => JSON.stringify(crucibleFile)),
+    /the base branch is main \(from seandavi\/pi-crucible's default branch on GitHub\), but there is no origin\/main\. Check that gh is logged in, run "git remote set-head origin --auto", or set "base"/,
+  );
+  const typo = { ...crucibleFile, base: "devle" };
+  await assert.rejects(
+    prepare(scripted(repoRules("OPEN", [[/^git cat-file blob /, { stdout: JSON.stringify(typo) }], [/refs\/remotes\/origin\/devle$/, { code: 1 }]])).exec, "/x", options, async () => JSON.stringify(typo)),
+    /origin\/main:\.pi\/crucible\.json \(fedcba9\) sets "base" to devle, but there is no origin\/devle; fix the name or push the branch/,
+  );
+});
+
+test("defaultBranch: GitHub, else origin/HEAD, else main; a name it cannot use is skipped", async () => {
+  const noHead: [RegExp, { code: number }] = [/^git symbolic-ref /, { code: 1 }];
+  const noGh: [RegExp, { code: number }] = [/^gh repo view /, { code: 1 }];
+  // GitHub wins over a local origin/HEAD, which any stage with a shell could repoint.
+  let s = scripted([[/^gh repo view o\/r --json defaultBranchRef --jq \.defaultBranchRef\.name$/, { stdout: "devel\n" }], [/^git symbolic-ref /, { stdout: "refs/remotes/origin/issue-5-evil\n" }]]);
+  assert.deepEqual(await defaultBranch(s.exec, "/r", "o/r"), { base: "devel", source: "o/r's default branch on GitHub" });
+  assert.ok(!s.lines().some((l) => l.startsWith("git symbolic-ref")), "origin/HEAD is not consulted when GitHub answers");
+  // Offline: origin/HEAD, read in full (a local branch named origin/main makes --short ambiguous).
+  s = scripted([noGh, [/^git symbolic-ref --quiet refs\/remotes\/origin\/HEAD$/, { stdout: "refs/remotes/origin/RELEASE_3_22\n" }]]);
+  assert.deepEqual(await defaultBranch(s.exec, "/r", "o/r"), { base: "RELEASE_3_22", source: "origin/HEAD" });
+  s = scripted([noGh, [/^git symbolic-ref /, { stdout: "remotes/origin/main\n" }]]);
+  assert.equal((await defaultBranch(s.exec, "/r", "o/r")).base, "main", "a short or odd ref is not taken apart");
+  s = scripted([noGh, noHead]);
+  assert.deepEqual(await defaultBranch(s.exec, "/r", "o/r"), { base: "main", source: "the fallback (GitHub did not say, and there is no origin/HEAD)" });
+  s = scripted([noHead]);
+  assert.equal((await defaultBranch(s.exec, "/r", null)).base, "main", "no repo: GitHub is not asked");
+  assert.ok(!s.lines().some((l) => l.startsWith("gh ")));
+  // Unusable names are skipped: shell text, an issue branch, HEAD.
+  s = scripted([[/^gh repo view /, { stdout: "x;y\n" }], [/^git symbolic-ref /, { stdout: "refs/remotes/origin/$(evil)\n" }]]);
+  assert.equal((await defaultBranch(s.exec, "/r", "o/r")).base, "main");
+  s = scripted([[/^gh repo view /, { stdout: "issue-5-evil\n" }], [/^git symbolic-ref /, { stdout: "refs/remotes/origin/HEAD\n" }]]);
+  assert.equal((await defaultBranch(s.exec, "/r", "o/r")).base, "main");
+});
+
+test('"base" in the config overrides the default branch, and the config is re-read from there', async () => {
+  const RELEASE_SHA = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+  const withBase = { ...crucibleFile, base: "RELEASE_3_22" };
+  const release: [RegExp, { stdout?: string; code?: number }][] = [
+    [/^git rev-parse --verify --quiet refs\/remotes\/origin\/RELEASE_3_22$/, { stdout: RELEASE_SHA + "\n" }],
+    [/^git cat-file -e eeeeee.*:\.pi\/crucible\.json$/, {}],
+    [/^git cat-file blob eeeeee.*:\.pi\/crucible\.json$/, { stdout: JSON.stringify({ ...withBase, parent: 7 }) }],
+  ];
+  const plan = await prepare(scripted(develRules(release, withBase)).exec, "/x", options, async () => JSON.stringify(withBase));
+  assert.equal(plan.args.base, "RELEASE_3_22");
+  assert.equal(plan.args.parent, 7, "the release branch's config drives the run");
+  assert.equal(plan.configSource, "origin/RELEASE_3_22:.pi/crucible.json (eeeeeee)");
+
+  const disagree: [RegExp, { stdout?: string; code?: number }][] = [release[0], release[1], [release[2][0], { stdout: JSON.stringify(crucibleFile) }]];
+  await assert.rejects(
+    prepare(scripted(develRules(disagree, withBase)).exec, "/x", options, async () => JSON.stringify(withBase)),
+    /the config on devel sets "base" to RELEASE_3_22, but origin\/RELEASE_3_22:\.pi\/crucible\.json \(eeeeeee\) sets it to nothing; make them agree/,
+  );
+  assert.deepEqual(crucibleFileErrors({ ...crucibleFile, base: "devel; rm" }).length > 0, true);
+  assert.deepEqual(crucibleFileErrors({ ...crucibleFile, base: "x.lock" }), ['/base: may not contain ".." or a component ending in "." or ".lock"']);
 });

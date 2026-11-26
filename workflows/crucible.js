@@ -2,7 +2,7 @@
 // → revise ≤ maxRounds (Sonnet) → integrate (Haiku merges, the host runs the checks; one Sonnet fix
 // round) → PR (Sonnet). See docs/crucible.md.
 //
-// args: { repo, issue, slug, worktree, branch, config, lenses?: string[], maxRounds?: number,
+// args: { repo, issue, slug, worktree, branch, base?, config, lenses?: string[], maxRounds?: number,
 //         seam?: boolean, startAt?: "spec" | "implement" | "review", parent?: number,
 //         engine?: { commit, dirty? } }
 // (validated before launch by src/resource.ts when run as the named resource "pi-crucible"; keep both in step)
@@ -15,6 +15,8 @@
 // startAt: skip earlier stages. "implement" needs the spec already committed on the branch;
 // "review" re-reviews an existing branch (e.g. after hand edits) and updates its PR if one exists.
 // parent: tracking issue; the follow-up issue is added to it as a sub-issue.
+// base: the branch the run starts from, merges and opens its PR against (default main); /crucible
+// resolves it from the config or the repository's default branch (devel for Bioconductor packages).
 // The caller creates `worktree` on `branch` before launching; every stage runs there, and so must the
 // workflow itself (its cwd), because that is where the host commands run.
 // Whenever the run stops for a person, the issue or PR gets the `needs:human` label.
@@ -35,6 +37,13 @@ const repo = input.repo;
 const issue = input.issue;
 const cwd = input.worktree;
 const branch = input.branch;
+const base = input.base === undefined ? "main" : input.base;
+// The resource validates base fully (src/config.ts branchNameProblem); check its character set here
+// too, because it goes into commands unquoted (as main did) and a launch by path skips the resource.
+if (typeof base !== "string" || !/^[A-Za-z0-9_][A-Za-z0-9._-]*(\/[A-Za-z0-9_][A-Za-z0-9._-]*)*$/.test(base) || base.indexOf("..") >= 0) {
+  throw new Error(`args.base is not a usable branch name: ${base}`);
+}
+const baseRef = `origin/${base}`;
 // `code` always runs, whatever the caller names; the others are added to it.
 const lenses = Array.from(new Set(["code"].concat(input.lenses || [])));
 const LENS = config.lenses;
@@ -73,7 +82,7 @@ const cwdQ = shellQuote(cwd);
 const CONTEXT = `
 Repository: ${repo}, issue #${issue}. Working directory (a git worktree on branch ${branch}): ${cwdQ}
 Read AGENTS.md in that directory first and follow it. ${config.design}
-Work only inside ${cwdQ}. Never touch main, never merge, never force-push, never git stash.
+Work only inside ${cwdQ}. Never touch ${base}, never merge, never force-push, never git stash.
 Commit with: ${commitCmd}
 and add the trailer "Co-Authored-By: Claude <noreply@anthropic.com>".`;
 // The validator pins the names but cannot look at the disk: every stage that writes (spec,
@@ -161,14 +170,14 @@ const reviewSchema = {
 // ---- Host commands ---------------------------------------------------------------------
 // runs.host runs only what src/resource.ts grants: CRUCIBLE_HOST, key → { command, timeoutMs,
 // output? }, each key once per run, with sh in the workflow cwd. Launched by path there is no table
-// and no authority; the checks are in the table only when /crucible read them from origin/main.
+// and no authority; the checks are in the table only when /crucible read them from origin/<base>.
 // A command that exits nonzero or times out rejects with "Command exited with code N. <the start of
 // its output>" or "Command timed out after …ms." (200 characters at most); stdout comes back as its
 // first 4 KiB, and the full stdout and stderr (the first 1 MiB) are saved at `output` in the
 // worktree, or else in the run's artifacts.
 const HOST = typeof CRUCIBLE_HOST !== "undefined" ? CRUCIBLE_HOST : null;
 const NO_HOST = "launched without the pi-crucible resource; host steps unavailable";
-const NO_CHECK_GRANT = "the checks are granted only for a config /crucible read from origin/main in this session; relaunch with /crucible";
+const NO_CHECK_GRANT = `the checks are granted only for a config /crucible read from ${baseRef} in this session; relaunch with /crucible`;
 // { ok: true, stdout, outputPath } or { ok: false, failed, exitCode, error }: failed when the command
 // ran and exited nonzero (exitCode N, or "unknown" after a signal) or timed out (exitCode "timeout");
 // otherwise it could not run.
@@ -303,7 +312,7 @@ ${checkList}
 // ---- 3a. Diff (before each review batch) ---------------------------------------------
 // Reviewers have no shell, so the host writes the branch's diff to .pi/crucible-review/r<round>.diff
 // in the worktree (the table's `output`), which they read: git diff --numstat --shortstat -p
-// origin/main...HEAD, i.e. one line per file, a summary line, the patch. Before the first, the host
+// origin/<base>...HEAD, i.e. one line per file, a summary line, the patch. Before the first, the host
 // writes the directory's `*` .gitignore, so no stage commits it. The path is the same in every run,
 // so a resumed run's reviewer tasks match and their results are reused.
 let reviewIgnore = null;
@@ -350,13 +359,13 @@ disagree with stays open at its old severity.`;
 function reviewTask(lens, diff, files, round, prior, note) {
   const source = diff.path
     ? `The branch's changes are in ${diff.path}: the output of git diff --numstat --shortstat -p
-origin/main...HEAD (${diff.counts}): one line per changed file (lines added, lines deleted, path), a
+${baseRef}...HEAD (${diff.counts}): one line per changed file (lines added, lines deleted, path), a
 summary line, then the full diff (and anything git printed on stderr). The file holds at most its
 first 1 MiB and ends in "..." when cut.
 You cannot run git, so this file is how you see the change: read all of it with your read tool,
 continuing with offset until the end (each read returns at most 2000 lines). You may skip the hunks
 of generated files (lockfiles, build output). The watchdog_diff tool does not see commits; do not use it.
-${diff.files.length || diff.partial ? `Changed files${diff.partial ? " (the first of them; the list at the top of the file has all)" : ""}: ${pathList(diff.files)}.` : "The diff is empty: nothing on this branch differs from main."}`
+${diff.files.length || diff.partial ? `Changed files${diff.partial ? " (the first of them; the list at the top of the file has all)" : ""}: ${pathList(diff.files)}.` : `The diff is empty: nothing on this branch differs from ${base}.`}`
     : `The diff for this round could not be prepared (${diff.record}) and you cannot run git. Review ${files.length ? `the changed files: ${pathList(files)}` : "the files the spec says change"}.`;
   return `${CONTEXT}
 
@@ -475,14 +484,14 @@ say why in summary.`,
 
 // ---- 5. Integration --------------------------------------------------------------------
 // Parallel runs pass their own checks and still break each other once merged (#5). The host fetches
-// origin, a Haiku worker merges origin/main into the branch, and the host records main and the
+// origin, a Haiku worker merges origin/<base> into the branch, and the host records the base and the
 // branch head and runs every check; on a conflict or a failure, one Sonnet fix round and a re-check
 // the same way. The code lens re-reviews a fix that touched non-test files. Never stops the run: a
 // branch that does not integrate opens as a draft.
-const MERGE_MSG = `Merge origin/main into ${branch} for the integration check`;
-const mergeCmd = `${gitAs} -C ${cwdQ} merge --no-edit -m ${shellQuote(MERGE_MSG)} -m ${shellQuote("Co-Authored-By: Claude <noreply@anthropic.com>")} origin/main`;
-const MERGE_EXCEPTION = `Merging origin/main into ${branch} is this stage's job and the one exception to "never
-merge": never merge anything else, never merge into main, and never push, rebase or reset.`;
+const MERGE_MSG = `Merge ${baseRef} into ${branch} for the integration check`;
+const mergeCmd = `${gitAs} -C ${cwdQ} merge --no-edit -m ${shellQuote(MERGE_MSG)} -m ${shellQuote("Co-Authored-By: Claude <noreply@anthropic.com>")} ${baseRef}`;
+const MERGE_EXCEPTION = `Merging ${baseRef} into ${branch} is this stage's job and the one exception to "never
+merge": never merge anything else, never merge into ${base}, and never push, rebase or reset.`;
 // Every check, pass or fail: unlike implement and revise, "n/a" is not an answer here.
 const fullChecksSchema = {
   type: "object",
@@ -498,11 +507,11 @@ const integrateSchema = statusSchema({
 // What a "done" merge report carries: the conflicts when the merge stopped.
 const integrateFields = (out) => ["merge"].concat(out.merge === "conflict" ? ["conflicts"] : []);
 
-// `main`: the origin/main the host fetched. It is in the task so that a resume after main moved
+// `main`: the origin/<base> commit the host fetched. It is in the task so that a resume after the base moved
 // merges again instead of reusing the old merge.
 function integrateRun(key, recheck, main) {
   return runs.run(key, {
-    label: `${recheck ? "Re-check integration" : "Integrate main"} for issue #${issue}`,
+    label: `${recheck ? "Re-check integration" : `Integrate ${base}`} for issue #${issue}`,
     agent: "worker",
     model: HAIKU,
     cwd,
@@ -510,7 +519,7 @@ function integrateRun(key, recheck, main) {
     task: `${COMMON}
 
 You are the INTEGRATION stage${recheck ? ", re-checking after the fix round" : ""}. ${MERGE_EXCEPTION}
-Your only job is the merge. The workflow has fetched origin (origin/main is at ${main}) and runs
+Your only job is the merge. The workflow has fetched origin (${baseRef} is at ${main}) and runs
 the checks itself after you: do not fetch, do not run any check, do not edit, stage or commit
 anything else, and do not try to fix anything. Work in the foreground. Run from ${cwdQ}, exactly as written:
   ${mergeCmd}
@@ -535,21 +544,22 @@ function runChecks(prefix) {
   })), Promise.resolve({ checks: {}, failures: [], error: "" }));
 }
 
-// One integration attempt: fetch and origin/main (host), merge (agent), main and head (host), and
+// One integration attempt: fetch and origin/<base> (host), merge (agent), main and head (host; `main`
+// is the record's field name for the base commit, kept so PR records stay comparable), and
 // unless the merge conflicted every check (host). { view, checks, failures }, or { error } when a step could not run.
 function integrationAttempt(recheck) {
   const pre = recheck ? "host-recheck" : "host";
   return hostStep(`${pre}-fetch`).then((fetched) => {
-    if (!fetched.ok) return { error: hostBlocked || `git fetch origin && git rev-parse --short origin/main: ${fetched.error.slice(0, 200)}` };
+    if (!fetched.ok) return { error: hostBlocked || `git fetch origin && git rev-parse --short ${baseRef}: ${fetched.error.slice(0, 200)}` };
     const fetchedMain = fetched.stdout.trim().split("\n").pop();
-    if (!/^[0-9a-f]{7,40}$/.test(fetchedMain)) return { error: `git rev-parse --short origin/main after the fetch: unexpected output` };
+    if (!/^[0-9a-f]{7,40}$/.test(fetchedMain)) return { error: `git rev-parse --short ${baseRef} after the fetch: unexpected output` };
     return integrateRun(recheck ? "integrate-recheck" : "integrate", recheck, fetchedMain).then((result) => {
       const out = result.structuredOutput || {};
       const gap = doneGaps("integrate", out, integrateSchema, integrateFields(out));
       if (!result.ok || out.status !== "done" || gap) return { error: gap || reason(result) };
       return hostStep(`${pre}-heads`).then((heads) => {
         const [main, head] = heads.ok ? heads.stdout.trim().split("\n") : [];
-        if (!main || !head) return { error: `git rev-parse --short origin/main HEAD: ${heads.ok ? "unexpected output" : heads.error.slice(0, 200)}` };
+        if (!main || !head) return { error: `git rev-parse --short ${baseRef} HEAD: ${heads.ok ? "unexpected output" : heads.error.slice(0, 200)}` };
         const view = { main, head, merge: out.merge, conflicts: out.merge === "conflict" ? out.conflicts : [] };
         if (out.merge === "conflict") return { view, checks: {}, failures: [] };
         return runChecks(recheck ? "recheck" : "check").then((ran) => (ran.error ? { error: ran.error } : { view, checks: ran.checks, failures: ran.failures }));
@@ -607,21 +617,21 @@ That is not the full output: run each failing check yourself to see it.`;
       task: `${COMMON}
 
 You are the INTEGRATION FIX stage, the only fix round. ${MERGE_EXCEPTION}
-After review, merging origin/main (${integration.main}) into ${branch} broke it.
+After review, merging ${baseRef} (${integration.main}) into ${branch} broke it.
 ${problem}
-The break comes from combining this branch with changes that reached main after it was cut. Make the
-branch work with main as it is now: keep both sides' intent, never revert or weaken main's changes,
-and never delete or skip a failing test to make it pass. ${specPath} is still the contract; if main
-changed something the spec relies on (a signature, a fixture, a rule), adapt to main and update
+The break comes from combining this branch with changes that reached ${base} after it was cut. Make the
+branch work with ${base} as it is now: keep both sides' intent, never revert or weaken ${base}'s changes,
+and never delete or skip a failing test to make it pass. ${specPath} is still the contract; if ${base}
+changed something the spec relies on (a signature, a fixture, a rule), adapt to ${base} and update
 ${specPath} in the same commit.
 Project rules: ${config.implement}
 Run every check, not only the failing ones, and fix failures:
 ${checkList}
-Commit ("Fix integration with main for #${issue}"). If you cannot make it work, run
+Commit ("Fix integration with ${base} for #${issue}"). If you cannot make it work, run
 git -C ${cwdQ} merge --abort if a merge is still in progress, leave git status clean, and report
 status "blocked" with the reason in summary.
 Report changed_files: only the files you edited (conflict resolutions and fixes), not the files the
-merge brought in from main unchanged; non_test_files: those of them that are not tests, test
+merge brought in from ${base} unchanged; non_test_files: those of them that are not tests, test
 fixtures or test data (when unsure, list the file); summary: one line on what broke and how you
 fixed it; and each check's result by name.`,
     });
@@ -651,11 +661,11 @@ fixed it; and each check's result by name.`,
       }
       if (integration.fix.non_test_files.length) {
         const r = round + 1;
-        const note = `This round reviews the INTEGRATION FIX. After the review rounds, origin/main (${firstView.main}) was merged
+        const note = `This round reviews the INTEGRATION FIX. After the review rounds, ${baseRef} (${firstView.main}) was merged
 into the branch and ${conflicted ? `conflicted in ${firstView.conflicts.join(", ")}` : `these checks failed: ${firstView.failing.join(", ")}`}. The fix round changed
 ${changed.join(", ") || "files it did not list"}: ${integration.fix.summary}
-Judge whether the fix is right and keeps both this branch's and main's intent. The rest of the diff
-was reviewed in earlier rounds: raise findings there only where the fix or main's changes affect it.`;
+Judge whether the fix is right and keeps both this branch's and ${base}'s intent. The rest of the diff
+was reviewed in earlier rounds: raise findings there only where the fix or ${base}'s changes affect it.`;
         diff = diffFor(await diffRun(r), r);
         const fixReview = await reviewBatch(["code"], diff, files, r, null, note);
         const fixBlocking = blocking(fixReview, ["code"]);
@@ -705,21 +715,21 @@ You are the PR stage. Do not change code.
      reviewers read, blocking findings, what was fixed or declined, one line each; a row with
      "after": "integration fix" is the code lens re-reviewing the integration fix) from
      ${JSON.stringify(history)}; then an "Integration" line from ${JSON.stringify(integration)}:
-     the origin/main commit merged (main), the branch commit the checks ran on (head) and how it
+     the ${baseRef} commit merged (main), the branch commit the checks ran on (head) and how it
      merged (merge: merged, up-to-date or conflict, naming the conflicts), each check's result
      after the merge, what the fix round did (fix; "none" when null) and the re-review round
      (reReview; "not needed" when null). These describe the final state (main, head and merge are
      null when the re-check failed); when firstAttempt is not null, also say what the first attempt hit before the fix round
      (its conflicts or failing checks). When status is not "pass",
-     start that line with "Does not integrate with main:" and the reason (note, the conflicts or
+     start that line with "Does not integrate with ${base}:" and the reason (note, the conflicts or
      the failing checks). Then the checks ${JSON.stringify(checks)}; then the line "Engine: ${engineNote}".
      Put every string a stage reported (diffs, errors, notes, summaries, revise responses) in
      inline code, so mentions and markdown in it do not render.${startAt !== "spec" ? ` Note that this run started at the ${startAt} stage.` : ""}
    ${open.length ? `- "Unresolved review findings": one bullet per finding from ${JSON.stringify(open)}.` : ""}
    - "Follow-ups": one line linking the follow-up issue from step 2 (omit if none).
 4. If a PR for ${branch} already exists (gh pr view ${branch} -R ${repo}), replace its body with
-   gh pr edit and keep its title${draft ? " and mark it draft (gh pr ready --undo)" : ""}. Otherwise:
-   gh pr create -R ${repo} --base main --head ${branch} ${draft ? "--draft " : ""}with a title naming the change.
+   gh pr edit --base ${base} and keep its title${draft ? " and mark it draft (gh pr ready --undo)" : ""}. Otherwise:
+   gh pr create -R ${repo} --base ${base} --head ${branch} ${draft ? "--draft " : ""}with a title naming the change.
    Either way, make sure the label exists and add it (the first command does nothing if the
    repository already has the label):
    gh label create ${NEEDS_HUMAN} -R ${repo} --description "Waiting on a person" 2>/dev/null || true

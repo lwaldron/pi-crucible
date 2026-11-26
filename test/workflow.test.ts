@@ -54,7 +54,7 @@ export async function simulate(
     if (!checkGrants) {
       checkGrants = new CheckGrants();
       const config = args.config as { checks?: { name: string; command: string }[] } | undefined;
-      if (config?.checks) checkGrants.record({ worktree: String(args.worktree), checks: config.checks });
+      if (config?.checks) checkGrants.record({ worktree: String(args.worktree), checks: config.checks, ...(args.base ? { base: String(args.base) } : {}) });
     }
     const resolved = crucibleResource(script, undefined, checkGrants).resolve(args);
     if ("script" in resolved) {
@@ -798,4 +798,41 @@ test("other stages' done reports without the fields the script reads take their 
   const fix = await simulate(args, happy({ "integrate-fix": { structuredOutput: { status: "done", summary: "", checks: { test: "pass" } } } }), { host: failingTest() });
   assert.ok(!keysOf(fix.calls).includes("integrate-recheck"));
   assert.equal(fix.result.integration.fix.summary, 'integrate-fix reported "done" without: changed_files');
+});
+
+// ---- Base branch (seandavi/pi-crucible#63) ----------------------------------------------
+test("a run on a devel-based repository diffs, fetches, merges and opens its PR against devel", async () => {
+  const devel = { ...args, base: "devel" };
+  const { hostCalls, task } = await simulate(devel, happy());
+  const commands = hostCalls.map((h) => h.command);
+  assert.ok(commands.includes(`${GIT} fetch origin && ${GIT} rev-parse --short origin/devel`), commands.join("\n"));
+  assert.ok(commands.includes(`${GIT} rev-parse --short origin/devel HEAD`));
+  assert.ok(commands.includes(`${GIT} diff --no-color --no-ext-diff --no-textconv --numstat --shortstat -p origin/devel...HEAD`));
+  for (const c of commands) assert.doesNotMatch(c, /origin\/main/, c);
+  assert.ok(task("integrate").includes("merge --no-edit -m 'Merge origin/devel into issue-2-scaffold for the integration check' -m 'Co-Authored-By: Claude <noreply@anthropic.com>' origin/devel\n"));
+  assert.match(task("integrate"), /origin\/devel is at c57139f/);
+  assert.match(task("integrate"), /never merge into devel/);
+  assert.match(task("pr"), /gh pr create -R \S+ --base devel --head issue-2-scaffold/);
+  assert.match(task("pr"), /gh pr edit --base devel and keep its title/, "an existing PR is retargeted, not just re-described");
+  assert.match(task("spec"), /Never touch devel, never merge/);
+  assert.doesNotMatch(task("pr"), /--base main/);
+});
+
+test("without base the run targets main, with the same host commands as before", async () => {
+  const { hostCalls, task } = await simulate(args, happy());
+  for (const h of hostCalls) assert.ok([WORKTREE, "echo '*'", FETCH, HEADS, DIFF, "npm test"].includes(h.command), h.command);
+  assert.match(task("pr"), /--base main --head/);
+});
+
+test("a run's checks are granted only for the base its config was read from", async () => {
+  const onMain = new CheckGrants();
+  onMain.record({ worktree: String(args.worktree), checks: engineConfig.checks });
+  const { result } = await simulate({ ...args, base: "devel" }, happy(), { checkGrants: onMain });
+  assert.match(result.integration.note, /no host grant for check-test: the checks are granted only for a config \/crucible read from origin\/devel/);
+});
+
+test("the script refuses a base that is not a plain branch name, even launched by path", async () => {
+  for (const base of ["devel; rm -rf ~", "../main", "-x", "a b"]) {
+    await assert.rejects(simulate({ ...args, base, config: engineConfig }, happy(), { raw: true }), /args\.base is not a usable branch name/, base);
+  }
 });

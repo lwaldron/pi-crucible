@@ -118,7 +118,7 @@ def crucible_flow(theme: dict[str, str]) -> str:
                                       ("<lens>", "review:<lens>")]):
         f.tag_box(950, 160 + i * 66, 240, 54, lens, when)
 
-    f.box(1280, top, 240, h, "Integrate · Haiku", ["host: fetch", "Haiku: merge", "  origin/main",
+    f.box(1280, top, 240, h, "Integrate · Haiku", ["host: fetch", "Haiku: merge", "  origin/<base>",
                                                    "host: every check"], "CORAL")
     f.box(1580, top, 240, h, "PR · Sonnet", ["push the branch", "follow-up issue for", "  minor/nit findings",
                                              "label needs:human"], "BLUE")

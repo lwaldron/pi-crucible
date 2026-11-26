@@ -12,21 +12,24 @@
 // (the worktree: /crucible launches there, and the script's first host step checks it).
 //
 // The args are the caller's, so they cannot be what authorises a check command. The extension
-// records the checks of each config /crucible read from origin/main (CheckGrants, kept in the
+// records the checks of each config /crucible read from origin/<base> (CheckGrants, kept in the
 // session as CHECK_GRANT_ENTRY entries so a /reload restores them), and resolve grants a run's
 // checks only when they are one of those records for its worktree.
 
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { engineConfigErrors, type EngineConfig } from "./config.ts";
+import { branchNameProblem, engineConfigErrors, type EngineConfig } from "./config.ts";
 
 type Check = EngineConfig["checks"][number];
 
 export const RESOURCE_NAME = "pi-crucible";
 /** The name before the rename to pi-crucible (#23); still registered so old launches resolve. */
 export const LEGACY_RESOURCE_NAME = "pi-factory";
-// 2: args are prepended to the script; 3: renamed (pi-crucible, CRUCIBLE_ARGS); 4: host commands.
-export const RESOURCE_VERSION = 4;
+// 2: args are prepended to the script; 3: renamed (pi-crucible, CRUCIBLE_ARGS); 4: host commands;
+// 5: base branch (no longer always main).
+export const RESOURCE_VERSION = 5;
+/** The base branch when args name none, as before base existed. */
+export const DEFAULT_BASE = "main";
 
 /** The workflow script shipped with this package. */
 export const SCRIPT_URL = new URL("../workflows/crucible.js", import.meta.url);
@@ -63,6 +66,7 @@ const FIELDS: Record<string, { required: boolean; check: FieldCheck }> = {
     check: (v) => (typeof v === "string" && v.startsWith("/") ? null : "must be an absolute path"),
   },
   branch: { required: true, check: str },
+  base: { required: false, check: branchNameProblem },
   lenses: {
     required: false,
     check: (v) =>
@@ -121,10 +125,11 @@ export function argErrors(args: Args): string[] {
     const missing = lenses.filter((l) => !defined[l]);
     if (missing.length) errors.push(`no lens text in config.lenses for: ${missing.join(", ")}`);
     // This validator is the only guard for hand launches. Pin the names the launcher derives, so
-    // stages cannot be pointed at main (or a path outside the issue's worktree) and the branch
-    // is safe to put in shell commands.
-    const { issue, slug, branch, worktree } = args as { issue: number; slug: string; branch: string; worktree: string };
+    // stages cannot be pointed at the base branch (or a path outside the issue's worktree) and the
+    // branch is safe to put in shell commands.
+    const { issue, slug, branch, worktree, base } = args as { issue: number; slug: string; branch: string; worktree: string; base?: string };
     if (branch !== `issue-${issue}-${slug}`) errors.push(`arg "branch" must be "issue-${issue}-${slug}" (issue-<issue>-<slug>)`);
+    if (base !== undefined && base === branch) errors.push('arg "base" may not be the issue branch');
     if (path.posix.normalize(worktree) !== worktree || !worktree.endsWith(`/issue-${issue}`)) {
       errors.push(`arg "worktree" must be a normalized absolute path ending in /issue-${issue}`);
     }
@@ -151,17 +156,23 @@ const GIT = "git -c core.hooksPath=/dev/null";
 
 /**
  * Every host command a run may execute, by runs.host key; resolve grants exactly these. The git
- * commands are constants. The checks are the strings of a config /crucible read from origin/main
- * (resolve passes none otherwise), and the stages ran the same strings in their shell before.
- * Nothing from issue, PR or model text reaches a command. Each key runs at most once per run, so a
- * replay (auto-resume) repeats the same idempotent steps.
+ * commands are constants apart from the base branch, which argErrors (and the launcher, from the
+ * config or git) holds to branchNameProblem's charset (checked again here), so it needs no quoting
+ * and a repository on main gets the same command strings as before base existed.
+ * The checks are the strings of a config /crucible read from origin/<base> (resolve passes none
+ * otherwise), and the stages ran the same strings in their shell before. Nothing from issue, PR or
+ * model text reaches a command. Each key runs at most once per run, so a replay (auto-resume)
+ * repeats the same idempotent steps.
  */
-export function hostTable(checks: readonly Check[]): Record<string, HostStep> {
+export function hostTable(checks: readonly Check[], base: string = DEFAULT_BASE): Record<string, HostStep> {
+  const problem = branchNameProblem(base);
+  if (problem) throw new Error(`base branch "${base}" ${problem}`);
+  const ref = `origin/${base}`;
   const git = (command: string, output?: string): HostStep => ({ command, timeoutMs: GIT_TIMEOUT_MS, ...(output ? { output } : {}) });
-  // The fetch prints the fetched origin/main, which the merge task names: a main that moved
+  // The fetch prints the fetched origin/<base>, which the merge task names: a base that moved
   // between a run and its resume changes that task, so the merge runs again.
-  const fetch = `${GIT} fetch origin && ${GIT} rev-parse --short origin/main`;
-  const heads = `${GIT} rev-parse --short origin/main HEAD`;
+  const fetch = `${GIT} fetch origin && ${GIT} rev-parse --short ${ref}`;
+  const heads = `${GIT} rev-parse --short ${ref} HEAD`;
   const table: Record<string, HostStep> = {
     "host-worktree": git(`${GIT} rev-parse --show-toplevel --abbrev-ref HEAD`),
     // Its output is the .gitignore. pi-subagents writes an output only inside the workflow cwd and
@@ -175,7 +186,7 @@ export function hostTable(checks: readonly Check[]): Record<string, HostStep> {
   // Review rounds 0..MAX_ROUNDS, and the integration fix's re-review after the last one. A fixed
   // path per round keeps the reviewers' tasks the same on a resume, so their results are reused.
   for (let r = 0; r <= MAX_ROUNDS + 1; r++) {
-    table[`host-diff-r${r}`] = git(`${GIT} diff --no-color --no-ext-diff --no-textconv --numstat --shortstat -p origin/main...HEAD`, `${REVIEW_DIR}/r${r}.diff`);
+    table[`host-diff-r${r}`] = git(`${GIT} diff --no-color --no-ext-diff --no-textconv --numstat --shortstat -p ${ref}...HEAD`, `${REVIEW_DIR}/r${r}.diff`);
   }
   for (const c of checks) {
     table[`check-${c.name}`] = { command: c.command, timeoutMs: CHECK_TIMEOUT_MS };
@@ -186,9 +197,12 @@ export function hostTable(checks: readonly Check[]): Record<string, HostStep> {
 
 /** The custom session entry the extension writes for each launch whose checks it granted. */
 export const CHECK_GRANT_ENTRY = "pi-crucible-check-grant";
-export type CheckGrant = { worktree: string; checks: Check[] };
+/** `base`: the branch the config was read from (origin/<base>); absent in entries from before base existed, meaning main. */
+export type CheckGrant = { worktree: string; checks: Check[]; base?: string };
 
-const checksKey = (checks: readonly Check[]) => JSON.stringify(checks.map((c) => [c.name, c.command]));
+// The base is part of the key: checks are granted only to a run against the branch their config came from.
+const checksKey = (checks: readonly Check[], base: string = DEFAULT_BASE) =>
+  JSON.stringify([base, checks.map((c) => [c.name, c.command])]);
 
 /**
  * The check lists /crucible launched with, by worktree. Every recorded list stays granted, so a
@@ -199,12 +213,12 @@ export class CheckGrants {
 
   record(grant: CheckGrant): void {
     const keys = this.byWorktree.get(grant.worktree) ?? new Set();
-    keys.add(checksKey(grant.checks));
+    keys.add(checksKey(grant.checks, grant.base));
     this.byWorktree.set(grant.worktree, keys);
   }
 
-  grants(worktree: string, checks: readonly Check[]): boolean {
-    return this.byWorktree.get(worktree)?.has(checksKey(checks)) ?? false;
+  grants(worktree: string, checks: readonly Check[], base: string = DEFAULT_BASE): boolean {
+    return this.byWorktree.get(worktree)?.has(checksKey(checks, base)) ?? false;
   }
 
   /** Rebuilt from the session's entries, on session_start. Entries of the wrong shape are skipped. */
@@ -215,7 +229,8 @@ export class CheckGrants {
       const g = e.data as Partial<CheckGrant> | undefined;
       const ok =
         typeof g?.worktree === "string" && Array.isArray(g.checks) &&
-        g.checks.every((c) => typeof c?.name === "string" && typeof c?.command === "string");
+        g.checks.every((c) => typeof c?.name === "string" && typeof c?.command === "string") &&
+        (g.base === undefined || branchNameProblem(g.base) === null);
       if (ok) out.record(g as CheckGrant);
     }
     return out;
@@ -231,7 +246,8 @@ export function crucibleResource(script: string, name: string = RESOURCE_NAME, c
       const errors = argErrors(args);
       if (errors.length) return { error: `pi-crucible: ${errors.join("; ")}.` };
       const { checks } = args.config as EngineConfig;
-      const table = hostTable(checkGrants.grants(args.worktree as string, checks) ? checks : []);
+      const base = (args.base as string | undefined) ?? DEFAULT_BASE;
+      const table = hostTable(checkGrants.grants(args.worktree as string, checks, base) ? checks : [], base);
       return {
         script: `const CRUCIBLE_ARGS = ${JSON.stringify(args)};\nconst CRUCIBLE_HOST = ${JSON.stringify(table)};\n${script}`,
         hostCommands: Object.entries(table).map(([key, { command }]) => ({ key, command })),

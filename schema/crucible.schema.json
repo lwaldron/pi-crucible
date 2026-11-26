@@ -27,6 +27,12 @@
       "minimum": 1,
       "description": "Tracking issue; follow-up issues become its sub-issues."
     },
+    "base": {
+      "type": "string",
+      "maxLength": 100,
+      "pattern": "^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*$",
+      "description": "Branch that runs start from, merge and open PRs against (default: the repository's default branch, e.g. devel for Bioconductor packages). The config is read from origin/<base>."
+    },
     "defaultLenses": {
       "type": "array",
       "items": {
@@ -92,13 +98,13 @@
             "minLength": 1,
             "maxLength": 500,
             "pattern": "^[^\\x00]*\\S[^\\x00]*$",
-            "description": "Shell command, run with sh from the worktree root. Integration runs it on the host exactly as written, granted only when /crucible read the config from origin/main."
+            "description": "Shell command, run with sh from the worktree root. Integration runs it on the host exactly as written, granted only when /crucible read the config from origin/<base>."
           }
         },
         "additionalProperties": false
       },
       "maxItems": 8,
-      "description": "Commands every writing stage runs and reports, by name; after merging main, integration runs all of them as host commands. Empty: the run reports \"no checks configured\"."
+      "description": "Commands every writing stage runs and reports, by name; after merging the base branch, integration runs all of them as host commands. Empty: the run reports \"no checks configured\"."
     },
     "lenses": {
       "type": "object",

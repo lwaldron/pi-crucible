@@ -1,7 +1,7 @@
 // The /crucible command's logic: from "/crucible 12" in a repo checkout to the workflow's args.
 //
 //   parseCommand  "/crucible" arguments → issue number and options
-//   prepare       fetches origin; reads .pi/crucible.json from origin/main, the issue, its branch and the engine commit; plans the launch
+//   prepare       fetches origin; resolves the base branch; reads .pi/crucible.json from origin/<base>, the issue, its branch and the engine commit; plans the launch
 //   ensureWorktree creates (or reuses) the issue's worktree and branch
 //   resolveWorktree points the plan at the worktree's real path
 //
@@ -11,8 +11,8 @@ import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { engineConfigOf, crucibleFileErrors, type CrucibleFile } from "./config.ts";
-import { argErrors } from "./resource.ts";
+import { branchNameProblem, engineConfigOf, crucibleFileErrors, type CrucibleFile } from "./config.ts";
+import { argErrors, DEFAULT_BASE } from "./resource.ts";
 
 export type Exec = (
   command: string,
@@ -125,8 +125,10 @@ export interface Plan {
   startAt: StartAt;
   /** Where the config was read from, for the dry run. */
   configSource: string;
-  /** The config is origin/main's, so the launch may grant its checks as host commands. */
+  /** The config is origin/<base>'s, so the launch may grant its checks as host commands. */
   configOnMain: boolean;
+  /** The branch the run starts from, merges and opens its PR against. */
+  base: string;
   args: Record<string, unknown>;
   warnings: string[];
 }
@@ -141,9 +143,11 @@ export function planLaunch(input: {
   engine?: { commit: string; dirty?: boolean };
   configSource: string;
   configOnMain?: boolean;
+  base?: string;
   home?: string;
 }): Plan {
   const { file, repoRoot, repo, issue, options } = input;
+  const base = input.base ?? DEFAULT_BASE;
   // An existing branch decides the slug (and so the spec path); the title only names a new branch.
   const prefix = `issue-${issue.number}-`;
   const slug = input.existingBranch ? input.existingBranch.slice(prefix.length) : slugify(issue.title);
@@ -156,6 +160,7 @@ export function planLaunch(input: {
     slug,
     worktree,
     branch,
+    base,
     lenses,
     seam,
     config: engineConfigOf(file),
@@ -167,7 +172,7 @@ export function planLaunch(input: {
   if (errors.length) throw new Error(`the planned args are invalid: ${errors.join("; ")}`);
   const size = Buffer.byteLength(JSON.stringify(args));
   if (size > 16 * 1024) throw new Error(`args are ${size} bytes; pi-subagents allows 16384. Shorten lens texts in .pi/crucible.json.`);
-  return { repoRoot, worktree, branch, startAt: options.startAt, configSource: input.configSource, configOnMain: input.configOnMain ?? false, args, warnings };
+  return { repoRoot, worktree, branch, startAt: options.startAt, configSource: input.configSource, configOnMain: input.configOnMain ?? false, base, args, warnings };
 }
 
 async function run(exec: Exec, cmd: string, args: string[], cwd?: string): Promise<string> {
@@ -223,9 +228,9 @@ export async function engineCommit(exec: Exec, packageRoot: string) {
 export interface LoadedConfig {
   /** The parsed JSON, not yet validated. */
   file: unknown;
-  /** Where it came from, for messages: "origin/main:.pi/crucible.json (abc1234)" or "<path> (working tree)". */
+  /** Where it came from, for messages: "origin/devel:.pi/crucible.json (abc1234)" or "<path> (working tree)". */
   source: string;
-  /** Read from origin/main, not the working tree. */
+  /** Read from origin/<base>, not the working tree. */
   onMain: boolean;
   warnings: string[];
 }
@@ -234,9 +239,10 @@ export interface LoadedConfig {
 export const CONFIG_NAMES = [".pi/crucible.json", ".pi/factory.json"];
 
 /**
- * The repository's config as origin/main has it, so a run uses the config reviewed on main rather
- * than whatever the main checkout has checked out. Falls back to the main checkout's working tree
- * only when origin/main has no config (a repository's first config PR) or there is no origin/main.
+ * The repository's config as origin/<base> has it, so a run uses the config reviewed on the base
+ * branch rather than whatever the main checkout has checked out. Falls back to the main checkout's
+ * working tree only when origin/<base> has no config (a repository's first config PR) or there is
+ * no origin/<base>.
  * Each place is tried with the current name first, then the legacy one (with a warning).
  * Call it after fetching origin.
  */
@@ -244,7 +250,9 @@ export async function readCrucibleFile(
   exec: Exec,
   repoRoot: string,
   readText: (p: string) => Promise<string>,
+  base: string = DEFAULT_BASE,
 ): Promise<LoadedConfig> {
+  const ref = `origin/${base}`;
   const parse = (text: string, source: string) => {
     try {
       return JSON.parse(text) as unknown;
@@ -254,22 +262,22 @@ export async function readCrucibleFile(
   };
   const legacy = (name: string) =>
     name === CONFIG_NAMES[0] ? [] : [`${name} is the old name; rename it to ${CONFIG_NAMES[0]} (pi-factory is now pi-crucible).`];
-  const main = await exec("git", ["rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"], { cwd: repoRoot });
-  const commit = main.code === 0 ? main.stdout.trim() : "";
+  const head = await exec("git", ["rev-parse", "--verify", "--quiet", `refs/remotes/${ref}`], { cwd: repoRoot });
+  const commit = head.code === 0 ? head.stdout.trim() : "";
   if (commit) {
     for (const name of CONFIG_NAMES) {
       if ((await exec("git", ["cat-file", "-e", `${commit}:${name}`], { cwd: repoRoot })).code !== 0) continue;
-      const source = `origin/main:${name} (${commit.slice(0, 7)})`;
+      const source = `${ref}:${name} (${commit.slice(0, 7)})`;
       const text = await run(exec, "git", ["cat-file", "blob", `${commit}:${name}`], repoRoot);
       const local = await readText(path.join(repoRoot, name)).catch(() => null);
       const differs =
         typeof local === "string" && local.trim() !== text
-          ? [`${path.join(repoRoot, name)} differs from ${source}; this run uses origin/main's. Merge the change to main to use it.`]
+          ? [`${path.join(repoRoot, name)} differs from ${source}; this run uses ${ref}'s. Merge the change to ${base} to use it.`]
           : [];
       return { file: parse(text, source), source, onMain: true, warnings: [...legacy(name), ...differs] };
     }
   }
-  const why = commit ? `origin/main has no ${CONFIG_NAMES[0]}` : "there is no origin/main";
+  const why = commit ? `${ref} has no ${CONFIG_NAMES[0]}` : `there is no ${ref}`;
   const failures: string[] = [];
   for (const name of CONFIG_NAMES) {
     const configPath = path.join(repoRoot, name);
@@ -285,11 +293,35 @@ export async function readCrucibleFile(
       onMain: false,
       warnings: [
         ...legacy(name),
-        `${why}; using ${source}, which has not been reviewed on main, so its checks are not granted as host commands and integration will report an error. Merge it to main.`,
+        `${why}; using ${source}, which has not been reviewed on ${base}, so its checks are not granted as host commands and integration will report an error. Merge it to ${base}.`,
       ],
     };
   }
   throw new Error(`no config to read: ${why}, and ${failures.join("; ")}. Run /crucible init, or see docs/crucible.md.`);
+}
+
+/**
+ * The repository's default branch, which runs use as their base unless the config sets "base":
+ * GitHub's default branch, else origin/HEAD as the clone recorded it (offline), else main.
+ * Bioconductor packages, for one, default to devel. GitHub comes first because origin/HEAD is a
+ * local ref that `git fetch` never corrects, so any stage with a shell could repoint it, and the
+ * base decides which config may grant host commands. A name that fails branchNameProblem
+ * (including HEAD and issue branches) is skipped.
+ */
+export async function defaultBranch(exec: Exec, repoRoot: string, repo: string | null): Promise<{ base: string; source: string }> {
+  const usable = (name: string) => name && branchNameProblem(name) === null;
+  if (repo) {
+    const gh = await exec("gh", ["repo", "view", repo, "--json", "defaultBranchRef", "--jq", ".defaultBranchRef.name"], { cwd: repoRoot });
+    const fromGh = gh.code === 0 ? gh.stdout.trim() : "";
+    if (usable(fromGh)) return { base: fromGh, source: `${repo}'s default branch on GitHub` };
+  }
+  // Not --short: with a local branch named origin/main it prints remotes/origin/main.
+  const prefix = "refs/remotes/origin/";
+  const head = await exec("git", ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"], { cwd: repoRoot });
+  const full = head.code === 0 ? head.stdout.trim() : "";
+  const fromHead = full.startsWith(prefix) ? full.slice(prefix.length) : "";
+  if (usable(fromHead)) return { base: fromHead, source: "origin/HEAD" };
+  return { base: DEFAULT_BASE, source: "the fallback (GitHub did not say, and there is no origin/HEAD)" };
 }
 
 export const PACKAGE_ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -302,17 +334,46 @@ export async function prepare(exec: Exec, cwd: string, options: CommandOptions, 
   });
   if (path.basename(commonDir) !== ".git") throw new Error(`${cwd}: bare or unusual repository layout (${commonDir})`);
   const repoRoot = path.dirname(commonDir);
-  // origin/main is only current after a fetch; offline, the local refs still answer.
+  // origin/<base> is only current after a fetch; offline, the local refs still answer.
   const fetchWarning: string[] = [];
   await run(exec, "git", ["fetch", "origin"], repoRoot).catch((e: Error) =>
     fetchWarning.push(`could not fetch origin (${e.message}); the config and the branch lookup used local refs`),
   );
-  const loaded = await readCrucibleFile(exec, repoRoot, readText);
-  const problems = crucibleFileErrors(loaded.file);
-  if (problems.length) throw new Error(`${loaded.source} is invalid:\n- ${problems.join("\n- ")}`);
+  // The config is read from the default branch; one that sets "base" to another branch is then
+  // read again from there, so the config that drives (and grants checks to) a run is its base's.
+  const remoteRepo = repoFromRemote(await run(exec, "git", ["remote", "get-url", "origin"], repoRoot).catch(() => ""));
+  const dflt = await defaultBranch(exec, repoRoot, remoteRepo);
+  const validated = async (base: string) => {
+    const loaded = await readCrucibleFile(exec, repoRoot, readText, base);
+    const problems = crucibleFileErrors(loaded.file);
+    if (problems.length) throw new Error(`${loaded.source} is invalid:\n- ${problems.join("\n- ")}`);
+    return loaded;
+  };
+  const hasRemote = async (branch: string) =>
+    (await exec("git", ["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${branch}`], { cwd: repoRoot })).code === 0;
+  let base = dflt.base;
+  if (!(await hasRemote(base))) {
+    throw new Error(
+      `the base branch is ${base} (from ${dflt.source}), but there is no origin/${base}. ` +
+        `Check that gh is logged in, run "git remote set-head origin --auto", or set "base" in .pi/crucible.json.`,
+    );
+  }
+  let loaded = await validated(base);
+  const configured = (loaded.file as CrucibleFile).base;
+  if (configured && configured !== base) {
+    if (!(await hasRemote(configured))) {
+      throw new Error(`${loaded.source} sets "base" to ${configured}, but there is no origin/${configured}; fix the name or push the branch`);
+    }
+    loaded = await validated(configured);
+    const again = (loaded.file as CrucibleFile).base;
+    if (again !== configured) {
+      throw new Error(`the config on ${dflt.base} sets "base" to ${configured}, but ${loaded.source} sets it to ${again ?? "nothing"}; make them agree`);
+    }
+    base = configured;
+  }
   const config = loaded.file as CrucibleFile;
 
-  const repo = config.repo ?? repoFromRemote(await run(exec, "git", ["remote", "get-url", "origin"], repoRoot));
+  const repo = config.repo ?? remoteRepo;
   if (!repo) throw new Error('cannot tell the GitHub repo from the origin remote; set "repo" in .pi/crucible.json');
 
   const raw = JSON.parse(
@@ -329,14 +390,14 @@ export async function prepare(exec: Exec, cwd: string, options: CommandOptions, 
   const existingBranch = (await findIssueBranch(exec, repoRoot, worktree, issue.number)) ?? undefined;
 
   const engine = await engineCommit(exec, PACKAGE_ROOT);
-  const plan = planLaunch({ file: config, repoRoot, repo, issue, options, existingBranch, engine, configSource: loaded.source, configOnMain: loaded.onMain });
+  const plan = planLaunch({ file: config, repoRoot, repo, issue, options, existingBranch, engine, configSource: loaded.source, configOnMain: loaded.onMain, base });
   plan.warnings = [...fetchWarning, ...loaded.warnings, ...plan.warnings, ...labelCheck.warnings];
   return plan;
 }
 
 /** Create the issue's worktree, or reuse it if it is already on the issue's branch. Returns what it did. */
 export async function ensureWorktree(exec: Exec, plan: Plan, exists: (p: string) => Promise<boolean>): Promise<string> {
-  const { repoRoot, worktree, branch, startAt } = plan;
+  const { repoRoot, worktree, branch, startAt, base } = plan;
   if (await exists(worktree)) {
     const current = await run(exec, "git", ["-C", worktree, "rev-parse", "--abbrev-ref", "HEAD"]).catch(() => "");
     if (current !== branch) throw new Error(`${worktree} exists but is on "${current || "no branch"}", not ${branch}; remove it or move it aside`);
@@ -353,8 +414,8 @@ export async function ensureWorktree(exec: Exec, plan: Plan, exists: (p: string)
     return `added ${worktree} tracking origin/${branch}`;
   }
   if (startAt !== "spec") throw new Error(`--start-at ${startAt} needs an existing branch ${branch}, locally or on origin`);
-  await run(exec, "git", ["worktree", "add", "-b", branch, worktree, "origin/main"], repoRoot);
-  return `added ${worktree} on a new branch ${branch} from origin/main`;
+  await run(exec, "git", ["worktree", "add", "-b", branch, worktree, `origin/${base}`], repoRoot);
+  return `added ${worktree} on a new branch ${branch} from origin/${base}`;
 }
 
 /**

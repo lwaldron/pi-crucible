@@ -195,7 +195,7 @@ export async function init(io: InitIO, cwd: string, options: InitOptions): Promi
     const target = path.join(repoRoot, CONFIG_NAMES[0]);
     if (options.write && !options.dryRun) {
       await io.writeText(target, text);
-      notes.push(["info", `Wrote ${target}. Edit the generic texts for this project, then merge it to main: runs read it from origin/main.`]);
+      notes.push(["info", `Wrote ${target}. Edit the generic texts for this project, then merge it to the default branch (or the "base" you set): runs read it from origin/<base>.`]);
     } else {
       notes.push(["info", `Starter ${CONFIG_NAMES[0]} (write it with /crucible init --write):\n${text}`]);
     }

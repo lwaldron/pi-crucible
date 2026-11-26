@@ -19,7 +19,7 @@ matters and the fast model where volume does. The script is
 | Diff | none | a host command, before each review round | `.pi/crucible-review/r<round>.diff` in the worktree, ignored by git | git's per-file counts, summary line and patch |
 | Review | Opus | `reviewer` (read-only), one per lens, in parallel | nothing | `{verdict, findings[]}` |
 | Revise | Sonnet | `worker` | fixes for blocker/major findings, spec updates | `{status, summary, responses[], changed_files, checks}` |
-| Integrate | Haiku merges; host commands fetch and check; Sonnet for the fix | `worker`, once after review | a merge of `origin/main` into the branch; on a conflict or failing check, one fix round and a re-check | merge: `{status, summary, merge, conflicts}`; fix: `{status, summary, changed_files, non_test_files, checks}` |
+| Integrate | Haiku merges; host commands fetch and check; Sonnet for the fix | `worker`, once after review | a merge of `origin/<base>` into the branch; on a conflict or failing check, one fix round and a re-check | merge: `{status, summary, merge, conflicts}`; fix: `{status, summary, changed_files, non_test_files, checks}` |
 | PR | Sonnet | `worker` | push, follow-up issue, `gh pr create` (or edit) | `{pr_url, draft, followup_issue}` |
 | Flag | Haiku | `worker` | `needs:human` label + comment on the issue | — |
 
@@ -53,7 +53,7 @@ even when nothing calls it yet. Added after #2, where four such findings came ba
 
 **The diff:** reviewers have no shell, so before each review round (round 0 and every
 re-review) a host command runs
-`git -c core.hooksPath=/dev/null diff --no-color --no-ext-diff --no-textconv --numstat --shortstat -p origin/main...HEAD`.
+`git -c core.hooksPath=/dev/null diff --no-color --no-ext-diff --no-textconv --numstat --shortstat -p origin/<base>...HEAD`.
 pi-subagents saves its stdout and stderr (the first 1 MiB) to `.pi/crucible-review/r<round>.diff`
 in the worktree. Before the first diff another host step writes `.pi/crucible-review/.gitignore`
 (`*`), so no stage commits the directory. The path is the same in every run, so after an
@@ -80,19 +80,20 @@ findings remain after round two, the PR opens as a **draft** listing them.
 **Follow-ups:** `minor` and `nit` findings are filed as one issue, "Follow-ups from the #n review"
 (a sub-issue of `parent` when given), and the PR links it.
 
-**Integration:** each run's checks pass against the main it started from, and parallel runs can
+**Integration:** each run's checks pass against the [base branch](#base-branch) it started from
+(`main`, or e.g. `devel`), and parallel runs can
 still break each other once merged (in bioc-mcp: a changed function signature, twice, and a test
-fixture's record ids). So after review the host fetches `origin` and prints `origin/main`'s
-commit. A Haiku worker merges `origin/main` into the branch (a merge commit, never a rebase) and
-only that: it fetches nothing and runs no check. Its task names that commit, so when main has
-moved between a run and its auto-resume the merge runs again instead of being reused. The host then records `main` and the branch `head` (`git rev-parse --short
-origin/main HEAD`) and, unless the merge conflicted, runs every configured check to the end, one
+fixture's record ids). So after review the host fetches `origin` and prints `origin/<base>`'s
+commit. A Haiku worker merges `origin/<base>` into the branch (a merge commit, never a rebase) and
+only that: it fetches nothing and runs no check. Its task names that commit, so when the base has
+moved between a run and its auto-resume the merge runs again instead of being reused. The host then records the base commit (the record's `main` field, whatever the base is called) and the branch `head` (`git rev-parse --short
+origin/<base> HEAD`) and, unless the merge conflicted, runs every configured check to the end, one
 after another. A check passes when it exits 0. It fails when it exits nonzero, is killed or runs
 past its 20-minute limit. A check that cannot run at all (a refused grant) is an integration error. On a
 conflict or a failing check, one Sonnet fix round gets the conflicting paths, or each failing
 check's exit code (`"timeout"`) and the first 200 characters of its output. pi-subagents gives the
 script no more than that, so the fix round is told to run the failing checks itself. It fixes the
-branch without reverting main's changes. A re-check then fetches, merges and runs the checks again
+branch without reverting the base's changes. A re-check then fetches, merges and runs the checks again
 the same way. If the fix touched files other than tests, fixtures and test data, the `code`
 lens re-reviews in one more round, with its own diff; its blocker/major findings are added to the
 still-open ones (it judges the fix, so it never clears an earlier finding) rather than starting
@@ -113,16 +114,16 @@ have acted. Your queue is `gh issue list -l needs:human` plus `gh pr list -l nee
 
 **Resuming:** `--start-at implement` skips the spec stage (the spec must already be on the branch);
 `--start-at review` re-reviews an existing branch and integrates it again, e.g. after hand edits
-or when main has moved, and replaces the body of its PR if one exists. Use it instead of fixing review findings by hand outside pi-crucible, so the
+or when the base has moved, and replaces the body (and base) of its PR if one exists. Use it instead of fixing review findings by hand outside pi-crucible, so the
 record stays in the PR.
 
 **Provenance:** `/crucible` passes the engine's commit (and whether its checkout had local changes),
 and the PR's crucible record ends with `Engine: seandavi/pi-crucible@<sha>`. The config is read from
-`origin/main`, so the run's config is the one at that commit (`--dry-run` shows it), unless
+`origin/<base>`, so the run's config is the one at that commit (`--dry-run` shows it), unless
 `/crucible` warned that it fell back to the working tree; then its checks are not granted (see
 [Host commands](#host-commands)).
 
-**Never automated:** merging the PR. A human merges, from the main session. (The integration stage merges main into the branch, never the branch into main.)
+**Never automated:** merging the PR. A human merges, from the main session. (The integration stage merges the base into the branch, never the branch into the base.)
 
 ## Host commands
 
@@ -138,10 +139,10 @@ stay with an agent. What the grant is and why it is safe:
   are:
   - `host-worktree`: `git rev-parse --show-toplevel --abbrev-ref HEAD`
   - `host-review-ignore`: `echo '*'`, saved as `.pi/crucible-review/.gitignore`
-  - `host-fetch` and `host-recheck-fetch`: `git fetch origin && git rev-parse --short origin/main`
-  - `host-heads` and `host-recheck-heads`: `git rev-parse --short origin/main HEAD`
+  - `host-fetch` and `host-recheck-fetch`: `git fetch origin && git rev-parse --short origin/<base>`
+  - `host-heads` and `host-recheck-heads`: `git rev-parse --short origin/<base> HEAD`
   - `host-diff-r0` to `host-diff-r6`:
-    `git diff --no-color --no-ext-diff --no-textconv --numstat --shortstat -p origin/main...HEAD`,
+    `git diff --no-color --no-ext-diff --no-textconv --numstat --shortstat -p origin/<base>...HEAD`,
     saved as `.pi/crucible-review/r<round>.diff`
   - `check-<name>` and `recheck-<name>`: each configured check's `command`, when granted (below)
 
@@ -149,20 +150,27 @@ stay with an agent. What the grant is and why it is safe:
   (the worktree path included) is put into any command. pi-subagents writes a step's saved output
   only inside the workflow cwd and never through a link; the other steps' output goes to the run's
   artifacts.
-- **Checks are granted only from origin/main.** The args are whoever calls the resource, so they
+- **The base branch is the one non-constant.** `<base>` above is the run's base branch (see
+  [Base branch](#base-branch)); `main` when the args name none, which gives exactly the commands
+  of engines before base existed. It is not quoted: the resource refuses (and `hostTable` throws
+  on) any base outside slash-separated components of `[A-Za-z0-9._-]`, none starting with `.` or
+  `-` or ending in `.` or `.lock`, and no `..`, so it holds no shell metacharacter. The workflow
+  script checks the same character set itself before using it, since a launch by path skips the resource.
+- **Checks are granted only from origin/&lt;base&gt;.** The args are whoever calls the resource, so they
   cannot be what authorises a command. When `/crucible` (or `crucible_launch`) launches from a
-  config it read from `origin/main`, the extension records that config's checks for the worktree,
-  in memory and as a `pi-crucible-check-grant` entry in the pi session. `resolve` grants
-  `check-*` and `recheck-*` only when `args.config.checks` is one of the lists recorded for
-  `args.worktree`. Otherwise (a hand launch through `subagent`, args with a changed or extra
-  check, a config `/crucible` read from the main checkout's working tree because `origin/main`
-  has none yet) it grants the git commands alone. The checks then cannot run, so integration is an
-  error that says so, and the PR opens as a draft. Merge the config to `main` and relaunch with
-  `/crucible`.
+  config it read from `origin/<base>`, the extension records that config's checks and that base
+  for the worktree, in memory and as a `pi-crucible-check-grant` entry in the pi session. `resolve`
+  grants `check-*` and `recheck-*` only when `args.config.checks` is one of the lists recorded for
+  `args.worktree` with `args.base` (an entry with no base, from before base existed, means
+  `main`). Otherwise (a hand launch through `subagent`, args with a changed or extra check or
+  another base, a config `/crucible` read from the main checkout's working tree because
+  `origin/<base>` has none yet) it grants the git commands alone. The checks then cannot run, so
+  integration is an error that says so, and the PR opens as a draft. Merge the config to the base
+  branch and relaunch with `/crucible`.
 - **Checks are the config's strings as written.** pi-subagents has no argv mode: it runs every
   host command with `sh -c` (`shell: true`). So a check may use `&&`, pipes and `cd`, as before.
   That is safe because of where the granted strings come from: the repo's owner wrote them on
-  `origin/main`, never in the issue's worktree, where the branch could edit them, and the implement
+  `origin/<base>`, never in the issue's worktree, where the branch could edit them, and the implement
   and revise stages already ran them in their shell. A shell metacharacter in a string the owner
   wrote grants nothing the owner did not have. (A stricter rule, plain words only with no shell
   syntax, would have broken 7 of the 13 configs in use in 2026-10.)
@@ -202,7 +210,7 @@ stay with an agent. What the grant is and why it is safe:
 ## Configuring a repository
 
 Each repository that uses the engine keeps two things: `AGENTS.md`, which every stage reads first,
-and `.pi/crucible.json`. Merge the config to `main`: `/crucible` reads it from `origin/main` (see
+and `.pi/crucible.json`. Merge the config to the base branch: `/crucible` reads it from `origin/<base>` (see
 [Running it](#running-it)). The engine holds no project text; everything below reaches the workflow as
 `args.config`. The schema is [`schema/crucible.schema.json`](../schema/crucible.schema.json)
 (generated from [`src/config.ts`](../src/config.ts)); point `$schema` at it for editor help.
@@ -212,13 +220,14 @@ and `.pi/crucible.json`. Merge the config to `main`: `/crucible` reads it from `
 | `design` | every stage | Where the design lives and how to treat it. |
 | `spec.design` | spec | What the spec's Design section must pin down for this project. |
 | `implement` | implement, integration fix | Project rules: fixtures, data tests must never read, setup steps. |
-| `checks` | implement, revise, integration, PR | `[{name, command}]`, run with `sh` from the worktree root and reported by name. A `fail` makes the PR a draft. After merging main, integration runs all of them as host commands, exactly as written and with a 20-minute limit each (see [Host commands](#host-commands)). |
+| `checks` | implement, revise, integration, PR | `[{name, command}]`, run with `sh` from the worktree root and reported by name. A `fail` makes the PR a draft. After merging the base branch, integration runs all of them as host commands, exactly as written and with a 20-minute limit each (see [Host commands](#host-commands)). |
 | `lenses` | review | `{name: text}`; `code` is required. |
 | `defaultLenses` | `/crucible` | Lenses every run gets; must include `code` (default `["code"]`). |
 | `seamNote` | review | What later issues build on, for the `seam` reviewer note. |
 | `skills` | implement, revise, integration fix, review | `{build, lenses: {name: skill}}`; `build` goes to implement, revise and the integration fix. |
 | `specDir` | spec | Default `docs/specs`. |
 | `worktreeRoot` | `/crucible` | Default `../<repo>-worktrees`, relative to the main checkout. |
+| `base` | `/crucible`, integration, PR | The branch runs start from, merge and open PRs against. Default: the repository's default branch (GitHub's, else `origin/HEAD`, else `main`). See [Base branch](#base-branch). |
 | `parent` | PR | Tracking issue; the follow-up issue becomes its sub-issue. |
 | `repo` | `/crucible` | `owner/name`, when the `origin` remote does not say. |
 | `commitAuthor` | every writing stage | `{name, email}`; default is the worktree's git config. The name may not contain control characters, backticks, `$` or `\`; the email is `local@domain` in plain characters. Both are single-quoted in the commit command. |
@@ -282,7 +291,7 @@ PR carries it; `/crucible` refuses to start without it), `seam`, and `review:<le
 `package.json` scripts (`typecheck`, `lint`, `test`), `justfile` or `Makefile` recipes (`check`,
 `lint`, `test`) and `pyproject.toml` (pytest, ruff), and offers a starter `.pi/crucible.json` with
 generic texts for `design`, `spec.design`, `implement` and the `code`, `security` and `ux` lenses.
-Edit those texts for the project (they make better runs) and merge the file to `main`. With no
+Edit those texts for the project (they make better runs) and merge the file to the base branch (the default branch, or `base`). With no
 checks detected the config has none, and runs report "no checks configured".
 
 ## Before a run: triage
@@ -308,17 +317,39 @@ From pi, anywhere inside the repository (its main checkout or any worktree):
 /crucible 12 --lens security       # add a lens the issue's labels do not ask for
 ```
 
-`/crucible` fetches `origin` and reads `.pi/crucible.json` as `origin/main` has it, so the config
-that drives a run is the one reviewed on main, whatever branch the main checkout is on or has
-uncommitted. Only when `origin/main` has no config yet (while a repository's first config PR is
-open) does it read the main checkout's working tree instead, with a warning. It also warns when
-the working tree's copy differs from main's, and `--dry-run` says which copy it used. It
+`/crucible` fetches `origin`, resolves the [base branch](#base-branch), and reads
+`.pi/crucible.json` as `origin/<base>` has it, so the config that drives a run is the one reviewed
+on the base branch, whatever branch the main checkout is on or has uncommitted. Only when
+`origin/<base>` has no config yet (while a repository's first config PR is open) does it read the
+main checkout's working tree instead, with a warning. It also warns when the working tree's copy
+differs from the base's, and `--dry-run` says which copy and which base it used. It
 validates the config; reads the issue (it
 must be open) for its title and labels; picks lenses from `defaultLenses`, `review:<lens>` labels
 and `--lens`, and `seam` from the label. It then creates the worktree
-`<worktreeRoot>/issue-<n>` on branch `issue-<n>-<slug>` from `origin/main` (or reuses it, or checks
+`<worktreeRoot>/issue-<n>` on branch `issue-<n>-<slug>` from `origin/<base>` (or reuses it, or checks
 out an existing branch, which `--start-at` requires) and launches the `pi-crucible` workflow
 asynchronously through pi-subagents. Follow the run with `/subagents-fleet`.
+
+### Base branch
+
+A run starts from, merges and opens its PR against one branch, its base. `/crucible` resolves it
+once, in `prepare`, and passes it to the workflow as `args.base`:
+
+1. the repository's default branch: GitHub's (`gh repo view --json defaultBranchRef`), else
+   `origin/HEAD` as the clone recorded it (offline), else `main`. GitHub comes first because
+   `origin/HEAD` is a local ref that `git fetch` never corrects, and the base decides which config
+   may grant host commands. Bioconductor packages default to `devel`, so they need no config for
+   this; `--dry-run` shows the base.
+2. `base` in `.pi/crucible.json`, read from the default branch, overrides it, for repositories whose
+   PRs should not target the default branch. The config is then read again from `origin/<base>`,
+   which must set the same `base`, so the config that drives the run (and grants its checks) is
+   the base branch's.
+
+A name outside the safe pattern in [Host commands](#host-commands), `HEAD`, or an issue branch
+(`issue-<n>-...`) is skipped at step 1 and is a config error at step 2. If there is no
+`origin/<base>`, `/crucible` stops before creating anything and says how to fix it (log in to gh,
+`git remote set-head origin --auto`, or set `base`). When `origin` is a fork and `repo` names the
+upstream, the base comes from the fork; set `base` if the two differ.
 
 The slug comes from the issue's title only for a new branch. If the issue already has a branch
 (the worktree's current one, else the one `issue-<n>-*` branch locally or on origin), that branch and its
@@ -358,7 +389,7 @@ subagent({ workflow: "pi-crucible", async: true, cwd: "<worktree>", args: { repo
 - Does round two ever happen, and does it converge?
 - Do findings cite the diff (`path:line` locations in changed hunks)? How often is a round's
   diff unavailable?
-- Integration: how often main had moved, how often the merge conflicted or a check failed after
+- Integration: how often the base had moved, how often the merge conflicted or a check failed after
   it, whether the fix round converged, and whether the code re-review found anything. Did a merge
   break still reach a human?
 - Time and tokens per stage, from the run receipts.
